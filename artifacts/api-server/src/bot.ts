@@ -25,6 +25,10 @@ const PACK_LABEL: Record<string, string> = {
   "Саша": "пачку сигарет",
   "Вера": "пачку стиков",
 };
+const PACK_LABEL_STATS: Record<string, string> = {
+  "Саша": "пачек сигарет",
+  "Вера": "пачек стиков",
+};
 
 type UserName = "Саша" | "Вера";
 
@@ -448,7 +452,7 @@ export function startBot(): void {
         const label = PACK_LABEL[s.name] ?? "пачка";
         grandTotal += s.total_spent;
         msg +=
-          `👤 ${s.name} (${label}, ${price} ${CURRENCY}/шт.)\n` +
+          `👤 ${s.name} (${PACK_LABEL_STATS[s.name] ?? label}, ${price} ${CURRENCY}/шт.)\n` +
           `  Сегодня: ${s.today_packs} пач. = ${s.today_spent.toLocaleString("ru-RU")} ${CURRENCY}\n` +
           `  За всё время: ${s.total_packs} пач. = ${s.total_spent.toLocaleString("ru-RU")} ${CURRENCY}\n\n`;
       }
@@ -549,12 +553,13 @@ function scheduleDailyStats(bot: TelegramBot): void {
         const money = moneyStats.find((s) => s.name === name);
         const spent = money ? money.total_spent : 0;
         const price = PACK_PRICE[name] ?? 0;
+        const labelStats = PACK_LABEL_STATS[name] ?? "пачек";
         msg +=
           `👤 ${name}\n` +
           `  🚬 Сигарет за неделю: ${total}\n` +
           `  📈 В среднем в день: ${avg}\n` +
           `  🔺 Максимум за день: ${maxDay}\n` +
-          `  💰 Куплено пачек всего: ${money?.total_packs ?? 0} = ${spent.toLocaleString("ru-RU")} ${CURRENCY}\n\n`;
+          `  💰 Куплено ${labelStats}: ${money?.total_packs ?? 0} = ${spent.toLocaleString("ru-RU")} ${CURRENCY}\n\n`;
       }
 
       const grandTotal = nameList.reduce((s, n) => s + (totalByCig[n] ?? 0), 0);
