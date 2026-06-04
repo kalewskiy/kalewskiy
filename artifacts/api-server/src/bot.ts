@@ -1,0 +1,304 @@
+import TelegramBot from "node-telegram-bot-api";
+import cron from "node-cron";
+import pg from "pg";
+import { logger } from "./lib/logger";
+
+const { Pool } = pg;
+
+const TOKEN = process.env["TELEGRAM_BOT_TOKEN"];
+if (!TOKEN) {
+  throw new Error("TELEGRAM_BOT_TOKEN is required");
+}
+
+const pool = new Pool({ connectionString: process.env["DATABASE_URL"] });
+
+const DAILY_LIMIT = 20;
+const NAMES = { sasha: "Саша", vera: "Вера" };
+
+type UserName = "Саша" | "Вера";
+
+async function getUser(telegramId: number): Promise<{ telegram_id: number; name: string } | null> {
+  const res = await pool.query<{ telegram_id: number; name: string }>(
+    "SELECT telegram_id, name FROM bot_users WHERE telegram_id = $1",
+    [telegramId]
+  );
+  return res.rows[0] ?? null;
+}
+
+async function getOtherUser(telegramId: number): Promise<{ telegram_id: number; name: string } | null> {
+  const res = await pool.query<{ telegram_id: number; name: string }>(
+    "SELECT telegram_id, name FROM bot_users WHERE telegram_id != $1 LIMIT 1",
+    [telegramId]
+  );
+  return res.rows[0] ?? null;
+}
+
+async function getTodayCount(telegramId: number): Promise<number> {
+  const res = await pool.query<{ count: string }>(
+    "SELECT COUNT(*) as count FROM cigarette_logs WHERE telegram_id = $1 AND smoked_at::date = CURRENT_DATE",
+    [telegramId]
+  );
+  return parseInt(res.rows[0]?.count ?? "0", 10);
+}
+
+async function getAllTodayCounts(): Promise<{ telegram_id: number; name: string; count: number }[]> {
+  const res = await pool.query<{ telegram_id: number; name: string; count: string }>(
+    `SELECT u.telegram_id, u.name, COUNT(l.id) as count
+     FROM bot_users u
+     LEFT JOIN cigarette_logs l 
+       ON l.telegram_id = u.telegram_id AND l.smoked_at::date = CURRENT_DATE
+     GROUP BY u.telegram_id, u.name
+     ORDER BY count DESC`
+  );
+  return res.rows.map((r) => ({ ...r, count: parseInt(r.count, 10) }));
+}
+
+function mainKeyboard() {
+  return {
+    reply_markup: {
+      keyboard: [
+        [{ text: "🚬 Покурил(а)" }, { text: "👋 Го курить!" }],
+        [{ text: "📊 Статистика сегодня" }],
+      ],
+      resize_keyboard: true,
+      persistent: true,
+    },
+  };
+}
+
+function registrationKeyboard() {
+  return {
+    reply_markup: {
+      keyboard: [[{ text: "Я Саша" }, { text: "Я Вера" }]],
+      resize_keyboard: true,
+      one_time_keyboard: true,
+    },
+  };
+}
+
+function progressBar(count: number, limit: number): string {
+  const filled = Math.min(count, limit);
+  const empty = Math.max(0, limit - filled);
+  return "🟥".repeat(filled) + "⬜".repeat(empty);
+}
+
+export function startBot(): void {
+  const bot = new TelegramBot(TOKEN!, { polling: true });
+
+  logger.info("Telegram bot started with polling");
+
+  bot.onText(/\/start/, async (msg) => {
+    const chatId = msg.chat.id;
+    const telegramId = msg.from?.id;
+    if (!telegramId) return;
+
+    const existing = await getUser(telegramId);
+    if (existing) {
+      await bot.sendMessage(
+        chatId,
+        `👋 Привет снова, ${existing.name}! Ты уже зарегистрирован(а).`,
+        mainKeyboard()
+      );
+      return;
+    }
+
+    await bot.sendMessage(
+      chatId,
+      "👋 Привет! Кто ты?",
+      registrationKeyboard()
+    );
+  });
+
+  bot.on("message", async (msg) => {
+    const chatId = msg.chat.id;
+    const telegramId = msg.from?.id;
+    const text = msg.text;
+    if (!telegramId || !text) return;
+
+    if (text === "/start") return;
+
+    if (text === "Я Саша" || text === "Я Вера") {
+      const existing = await getUser(telegramId);
+      if (existing) {
+        await bot.sendMessage(chatId, `Ты уже зарегистрирован(а) как ${existing.name}!`, mainKeyboard());
+        return;
+      }
+
+      const name = text === "Я Саша" ? NAMES.sasha : NAMES.vera;
+
+      const alreadyTaken = await pool.query("SELECT telegram_id FROM bot_users WHERE name = $1", [name]);
+      if (alreadyTaken.rows.length > 0) {
+        await bot.sendMessage(chatId, `❌ ${name} уже зарегистрирован(а). Выбери другое имя.`, registrationKeyboard());
+        return;
+      }
+
+      await pool.query("INSERT INTO bot_users (telegram_id, name) VALUES ($1, $2)", [telegramId, name]);
+      logger.info({ telegramId, name }, "User registered");
+
+      await bot.sendMessage(chatId, `✅ Отлично, ${name}! Теперь ты в системе 🎉`, mainKeyboard());
+
+      const other = await getOtherUser(telegramId);
+      if (other) {
+        await bot.sendMessage(
+          other.telegram_id,
+          `📣 ${name} только что подключился(ась) к боту!`
+        );
+      }
+      return;
+    }
+
+    const user = await getUser(telegramId);
+    if (!user) {
+      await bot.sendMessage(chatId, "Сначала нажми /start чтобы зарегистрироваться.", registrationKeyboard());
+      return;
+    }
+
+    if (text === "🚬 Покурил(а)") {
+      const todayCount = await getTodayCount(telegramId);
+
+      if (todayCount >= DAILY_LIMIT) {
+        await bot.sendMessage(
+          chatId,
+          `🛑 ${user.name}, ты достиг(ла) лимита ${DAILY_LIMIT} сигарет на сегодня! Хватит курить 🙅`
+        );
+        return;
+      }
+
+      await pool.query("INSERT INTO cigarette_logs (telegram_id) VALUES ($1)", [telegramId]);
+      const newCount = todayCount + 1;
+      const remaining = DAILY_LIMIT - newCount;
+      const bar = progressBar(newCount, DAILY_LIMIT);
+
+      const selfMsg =
+        `✅ Записано! Сегодня ты покурил(а) уже ${newCount} раз.\n` +
+        `${bar}\n` +
+        `Осталось: ${remaining} из ${DAILY_LIMIT}`;
+
+      await bot.sendMessage(chatId, selfMsg, mainKeyboard() as any);
+
+      const other = await getOtherUser(telegramId);
+      if (other) {
+        const otherMsg =
+          `🚬 ${user.name} только что покурил(а)! (${newCount} за сегодня)\n${bar}`;
+        await bot.sendMessage(other.telegram_id, otherMsg);
+      }
+
+      if (newCount >= DAILY_LIMIT) {
+        await bot.sendMessage(chatId, `⚠️ Это была последняя сигарета на сегодня! Лимит ${DAILY_LIMIT} исчерпан.`);
+        if (other) {
+          await bot.sendMessage(
+            other.telegram_id,
+            `⚠️ ${user.name} достиг(ла) дневного лимита ${DAILY_LIMIT} сигарет!`
+          );
+        }
+      }
+      return;
+    }
+
+    if (text === "👋 Го курить!") {
+      const other = await getOtherUser(telegramId);
+      if (!other) {
+        await bot.sendMessage(chatId, "😅 Второй пользователь ещё не зарегистрирован. Попроси его написать /start.");
+        return;
+      }
+
+      const todayCount = await getTodayCount(telegramId);
+      if (todayCount >= DAILY_LIMIT) {
+        await bot.sendMessage(chatId, `🛑 У тебя лимит исчерпан — ${DAILY_LIMIT} сигарет! Тебе уже хватит 😅`);
+        return;
+      }
+
+      await bot.sendMessage(chatId, `📨 Отправил(а) приглашение для ${other.name}!`);
+      await bot.sendMessage(
+        other.telegram_id,
+        `👋 ${user.name} зовёт тебя покурить! Го? 🚬`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: "✅ Иду!", callback_data: "accept_smoke" },
+                { text: "❌ Не могу", callback_data: "decline_smoke" },
+              ],
+            ],
+          },
+        }
+      );
+      return;
+    }
+
+    if (text === "📊 Статистика сегодня") {
+      const stats = await getAllTodayCounts();
+      let msg = "📊 Статистика за сегодня:\n\n";
+      for (const s of stats) {
+        const bar = progressBar(s.count, DAILY_LIMIT);
+        msg += `${s.name}: ${s.count}/${DAILY_LIMIT} сигарет\n${bar}\n\n`;
+      }
+      if (stats.length === 0) {
+        msg += "Пока никто не зарегистрирован.";
+      }
+      await bot.sendMessage(chatId, msg.trim(), mainKeyboard() as any);
+      return;
+    }
+  });
+
+  bot.on("callback_query", async (query) => {
+    const chatId = query.message?.chat.id;
+    const telegramId = query.from?.id;
+    if (!chatId || !telegramId) return;
+
+    const user = await getUser(telegramId);
+    const other = user ? await getOtherUser(telegramId) : null;
+
+    if (query.data === "accept_smoke") {
+      await bot.answerCallbackQuery(query.id, { text: "Идёшь курить! 🚬" });
+      await bot.sendMessage(chatId, "✅ Отлично! Идёшь курить 🚬 Не забудь нажать 'Покурил(а)' когда закончишь!", mainKeyboard() as any);
+      if (other) {
+        await bot.sendMessage(other.telegram_id, `✅ ${user!.name} согласился(ась)! Идёт курить 🚬`);
+      }
+    } else if (query.data === "decline_smoke") {
+      await bot.answerCallbackQuery(query.id, { text: "Отказался(ась)" });
+      await bot.sendMessage(chatId, "❌ Ты отказался(ась) от приглашения.");
+      if (other) {
+        await bot.sendMessage(other.telegram_id, `❌ ${user!.name} не может сейчас покурить.`);
+      }
+    }
+  });
+
+  bot.on("polling_error", (err) => {
+    logger.error({ err }, "Telegram polling error");
+  });
+
+  scheduleDailyStats(bot);
+}
+
+function scheduleDailyStats(bot: TelegramBot): void {
+  cron.schedule("0 21 * * *", async () => {
+    logger.info("Sending daily statistics");
+    try {
+      const stats = await getAllTodayCounts();
+      if (stats.length === 0) return;
+
+      let msg = "🌙 Итоги дня:\n\n";
+      for (const s of stats) {
+        const bar = progressBar(s.count, DAILY_LIMIT);
+        msg += `${s.name}: ${s.count}/${DAILY_LIMIT} сигарет\n${bar}\n\n`;
+      }
+
+      const maxCount = Math.max(...stats.map((s) => s.count));
+      const leader = stats.find((s) => s.count === maxCount);
+      if (leader && stats.length > 1) {
+        msg += `🏆 Сегодня больше всех курил(а): ${leader.name} (${leader.count} сиг.)`;
+      }
+
+      for (const s of stats) {
+        await bot.sendMessage(s.telegram_id, msg.trim());
+      }
+    } catch (err) {
+      logger.error({ err }, "Error sending daily stats");
+    }
+  }, {
+    timezone: "Europe/Moscow"
+  });
+
+  logger.info("Daily stats cron scheduled at 21:00 Moscow time");
+}
