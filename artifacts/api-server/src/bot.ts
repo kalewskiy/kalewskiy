@@ -173,6 +173,7 @@ function mainKeyboard() {
         [{ text: "🚬 Покурил(а)" }, { text: "👋 Го курить!" }],
         [{ text: "📊 Статистика сегодня" }, { text: "📅 История (7 дней)" }],
         [{ text: "💰 Купил(а) пачку" }, { text: "💵 Деньги" }],
+        [{ text: "↩️ Отмена последней" }],
       ],
       resize_keyboard: true,
       persistent: true,
@@ -370,6 +371,39 @@ export function startBot(): void {
     if (text === "📅 История (7 дней)" || text === "/история") {
       const rows = await get7DayHistory();
       await bot.sendMessage(chatId, formatHistoryMessage(rows), mainKeyboard() as any);
+      return;
+    }
+
+    if (text === "↩️ Отмена последней") {
+      const res = await pool.query<{ id: number }>(
+        `SELECT id FROM cigarette_logs
+         WHERE telegram_id = $1 AND smoked_at::date = CURRENT_DATE
+         ORDER BY smoked_at DESC LIMIT 1`,
+        [telegramId]
+      );
+      const last = res.rows[0];
+      if (!last) {
+        await bot.sendMessage(chatId, "🤷 Нечего отменять — сегодня ты ещё не курил(а).", mainKeyboard() as any);
+        return;
+      }
+
+      await pool.query("DELETE FROM cigarette_logs WHERE id = $1", [last.id]);
+      const newCount = await getTodayCount(telegramId);
+      const bar = progressBar(newCount, DAILY_LIMIT);
+
+      await bot.sendMessage(
+        chatId,
+        `↩️ Последняя сигарета отменена!\n\nТеперь у тебя ${newCount}/${DAILY_LIMIT} за сегодня.\n${bar}`,
+        mainKeyboard() as any
+      );
+
+      const other = await getOtherUser(telegramId);
+      if (other) {
+        await bot.sendMessage(
+          other.telegram_id,
+          `↩️ ${user.name} отменил(а) последнюю сигарету. Теперь у него/неё ${newCount}/${DAILY_LIMIT}.`
+        );
+      }
       return;
     }
 
