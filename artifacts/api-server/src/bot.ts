@@ -41,6 +41,29 @@ async function getTodayCount(telegramId: number): Promise<number> {
   return parseInt(res.rows[0]?.count ?? "0", 10);
 }
 
+type DayRow = { day: string; name: string; count: number };
+
+async function get7DayHistory(): Promise<DayRow[]> {
+  const res = await pool.query<{ day: string; name: string; count: string }>(
+    `SELECT
+       TO_CHAR(d.day, 'YYYY-MM-DD') as day,
+       u.name,
+       COALESCE(COUNT(l.id), 0) as count
+     FROM generate_series(
+       (CURRENT_DATE - INTERVAL '6 days')::date,
+       CURRENT_DATE,
+       '1 day'
+     ) AS d(day)
+     CROSS JOIN bot_users u
+     LEFT JOIN cigarette_logs l
+       ON l.telegram_id = u.telegram_id
+      AND l.smoked_at::date = d.day
+     GROUP BY d.day, u.telegram_id, u.name
+     ORDER BY d.day ASC, u.name ASC`
+  );
+  return res.rows.map((r) => ({ day: r.day, name: r.name, count: parseInt(r.count, 10) }));
+}
+
 async function getAllTodayCounts(): Promise<{ telegram_id: number; name: string; count: number }[]> {
   const res = await pool.query<{ telegram_id: number; name: string; count: string }>(
     `SELECT u.telegram_id, u.name, COUNT(l.id) as count
@@ -53,12 +76,53 @@ async function getAllTodayCounts(): Promise<{ telegram_id: number; name: string;
   return res.rows.map((r) => ({ ...r, count: parseInt(r.count, 10) }));
 }
 
+const DAYS_RU = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
+
+function formatHistoryMessage(rows: DayRow[]): string {
+  if (rows.length === 0) return "📅 Нет данных за последние 7 дней.";
+
+  const byDay = new Map<string, Map<string, number>>();
+  const names = new Set<string>();
+
+  for (const r of rows) {
+    names.add(r.name);
+    if (!byDay.has(r.day)) byDay.set(r.day, new Map());
+    byDay.get(r.day)!.set(r.name, r.count);
+  }
+
+  const nameList = Array.from(names).sort();
+  let msg = "📅 История за 7 дней:\n\n";
+
+  for (const [day, counts] of byDay) {
+    const date = new Date(day + "T12:00:00Z");
+    const dowRu = DAYS_RU[date.getUTCDay()];
+    const dateLabel = `${date.getUTCDate().toString().padStart(2, "0")}.${(date.getUTCMonth() + 1).toString().padStart(2, "0")} (${dowRu})`;
+
+    const parts = nameList.map((name) => {
+      const cnt = counts.get(name) ?? 0;
+      return `${name}: ${cnt}`;
+    });
+
+    const total = nameList.reduce((sum, n) => sum + (counts.get(n) ?? 0), 0);
+    const bar = "🚬".repeat(Math.min(total, 10)) + (total > 10 ? `+${total - 10}` : "");
+    msg += `${dateLabel}  ${parts.join("  |  ")}  ${bar || "—"}\n`;
+  }
+
+  const totals = nameList.map((name) => {
+    const total = rows.filter((r) => r.name === name).reduce((s, r) => s + r.count, 0);
+    return `${name}: ${total}`;
+  });
+  msg += `\n📦 Итого за 7 дней:\n${totals.join("\n")}`;
+
+  return msg;
+}
+
 function mainKeyboard() {
   return {
     reply_markup: {
       keyboard: [
         [{ text: "🚬 Покурил(а)" }, { text: "👋 Го курить!" }],
-        [{ text: "📊 Статистика сегодня" }],
+        [{ text: "📊 Статистика сегодня" }, { text: "📅 История (7 дней)" }],
       ],
       resize_keyboard: true,
       persistent: true,
@@ -86,6 +150,19 @@ export function startBot(): void {
   const bot = new TelegramBot(TOKEN!, { polling: true });
 
   logger.info("Telegram bot started with polling");
+
+  bot.onText(/\/история/, async (msg) => {
+    const chatId = msg.chat.id;
+    const telegramId = msg.from?.id;
+    if (!telegramId) return;
+    const user = await getUser(telegramId);
+    if (!user) {
+      await bot.sendMessage(chatId, "Сначала нажми /start чтобы зарегистрироваться.");
+      return;
+    }
+    const rows = await get7DayHistory();
+    await bot.sendMessage(chatId, formatHistoryMessage(rows), mainKeyboard() as any);
+  });
 
   bot.onText(/\/start/, async (msg) => {
     const chatId = msg.chat.id;
@@ -237,6 +314,12 @@ export function startBot(): void {
         msg += "Пока никто не зарегистрирован.";
       }
       await bot.sendMessage(chatId, msg.trim(), mainKeyboard() as any);
+      return;
+    }
+
+    if (text === "📅 История (7 дней)" || text === "/история") {
+      const rows = await get7DayHistory();
+      await bot.sendMessage(chatId, formatHistoryMessage(rows), mainKeyboard() as any);
       return;
     }
   });
