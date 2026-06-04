@@ -15,6 +15,15 @@ const pool = new Pool({ connectionString: process.env["DATABASE_URL"] });
 const DAILY_LIMIT = 20;
 const NAMES = { sasha: "Саша", vera: "Вера" };
 
+const PACK_PRICE: Record<string, number> = {
+  "Саша": 1250,
+  "Вера": 1150,
+};
+const PACK_LABEL: Record<string, string> = {
+  "Саша": "пачку сигарет",
+  "Вера": "пачку стиков",
+};
+
 type UserName = "Саша" | "Вера";
 
 async function getUser(telegramId: number): Promise<{ telegram_id: number; name: string } | null> {
@@ -62,6 +71,44 @@ async function get7DayHistory(): Promise<DayRow[]> {
      ORDER BY d.day ASC, u.name ASC`
   );
   return res.rows.map((r) => ({ day: r.day, name: r.name, count: parseInt(r.count, 10) }));
+}
+
+type MoneyStats = {
+  telegram_id: number;
+  name: string;
+  total_packs: number;
+  total_spent: number;
+  today_packs: number;
+  today_spent: number;
+};
+
+async function getMoneyStats(): Promise<MoneyStats[]> {
+  const res = await pool.query<{
+    telegram_id: number;
+    name: string;
+    total_packs: string;
+    today_packs: string;
+  }>(
+    `SELECT u.telegram_id, u.name,
+       COUNT(p.id) as total_packs,
+       COUNT(p.id) FILTER (WHERE p.purchased_at::date = CURRENT_DATE) as today_packs
+     FROM bot_users u
+     LEFT JOIN pack_purchases p ON p.telegram_id = u.telegram_id
+     GROUP BY u.telegram_id, u.name`
+  );
+  return res.rows.map((r) => {
+    const price = PACK_PRICE[r.name] ?? 0;
+    const totalPacks = parseInt(r.total_packs, 10);
+    const todayPacks = parseInt(r.today_packs, 10);
+    return {
+      telegram_id: r.telegram_id,
+      name: r.name,
+      total_packs: totalPacks,
+      total_spent: totalPacks * price,
+      today_packs: todayPacks,
+      today_spent: todayPacks * price,
+    };
+  });
 }
 
 async function getAllTodayCounts(): Promise<{ telegram_id: number; name: string; count: number }[]> {
@@ -123,6 +170,7 @@ function mainKeyboard() {
       keyboard: [
         [{ text: "🚬 Покурил(а)" }, { text: "👋 Го курить!" }],
         [{ text: "📊 Статистика сегодня" }, { text: "📅 История (7 дней)" }],
+        [{ text: "💰 Купил(а) пачку" }, { text: "💵 Деньги" }],
       ],
       resize_keyboard: true,
       persistent: true,
@@ -320,6 +368,56 @@ export function startBot(): void {
     if (text === "📅 История (7 дней)" || text === "/история") {
       const rows = await get7DayHistory();
       await bot.sendMessage(chatId, formatHistoryMessage(rows), mainKeyboard() as any);
+      return;
+    }
+
+    if (text === "💰 Купил(а) пачку") {
+      const price = PACK_PRICE[user.name] ?? 0;
+      const label = PACK_LABEL[user.name] ?? "пачку";
+
+      await pool.query("INSERT INTO pack_purchases (telegram_id) VALUES ($1)", [telegramId]);
+
+      const allStats = await getMoneyStats();
+      const myStats = allStats.find((s) => s.telegram_id === telegramId);
+      const totalPacks = myStats?.total_packs ?? 1;
+      const totalSpent = myStats?.total_spent ?? price;
+
+      const selfMsg =
+        `🛒 Записал(а)! Ты купил(а) ${label} за ${price} ₽.\n\n` +
+        `📦 Всего пачек куплено: ${totalPacks}\n` +
+        `💸 Потрачено всего: ${totalSpent.toLocaleString("ru-RU")} ₽`;
+      await bot.sendMessage(chatId, selfMsg, mainKeyboard() as any);
+
+      const other = await getOtherUser(telegramId);
+      if (other) {
+        await bot.sendMessage(
+          other.telegram_id,
+          `🛒 ${user.name} купил(а) ${label} за ${price} ₽`
+        );
+      }
+      return;
+    }
+
+    if (text === "💵 Деньги" || text === "/деньги") {
+      const stats = await getMoneyStats();
+      if (stats.length === 0) {
+        await bot.sendMessage(chatId, "Нет данных — никто ещё не покупал пачки.");
+        return;
+      }
+
+      let msg = "💵 Статистика по деньгам:\n\n";
+      let grandTotal = 0;
+      for (const s of stats) {
+        const price = PACK_PRICE[s.name] ?? 0;
+        const label = PACK_LABEL[s.name] ?? "пачка";
+        grandTotal += s.total_spent;
+        msg +=
+          `👤 ${s.name} (${label}, ${price} ₽/шт.)\n` +
+          `  Сегодня: ${s.today_packs} пач. = ${s.today_spent.toLocaleString("ru-RU")} ₽\n` +
+          `  За всё время: ${s.total_packs} пач. = ${s.total_spent.toLocaleString("ru-RU")} ₽\n\n`;
+      }
+      msg += `💰 Итого потрачено на двоих: ${grandTotal.toLocaleString("ru-RU")} ₽`;
+      await bot.sendMessage(chatId, msg.trim(), mainKeyboard() as any);
       return;
     }
   });
