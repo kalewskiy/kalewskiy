@@ -15,6 +15,8 @@ const pool = new Pool({ connectionString: process.env["DATABASE_URL"] });
 const DAILY_LIMIT = 20;
 const NAMES = { sasha: "Саша", vera: "Вера" };
 
+const CURRENCY = "₸";
+
 const PACK_PRICE: Record<string, number> = {
   "Саша": 1250,
   "Вера": 1150,
@@ -383,16 +385,16 @@ export function startBot(): void {
       const totalSpent = myStats?.total_spent ?? price;
 
       const selfMsg =
-        `🛒 Записал(а)! Ты купил(а) ${label} за ${price} ₽.\n\n` +
+        `🛒 Записал(а)! Ты купил(а) ${label} за ${price} ${CURRENCY}.\n\n` +
         `📦 Всего пачек куплено: ${totalPacks}\n` +
-        `💸 Потрачено всего: ${totalSpent.toLocaleString("ru-RU")} ₽`;
+        `💸 Потрачено всего: ${totalSpent.toLocaleString("ru-RU")} ${CURRENCY}`;
       await bot.sendMessage(chatId, selfMsg, mainKeyboard() as any);
 
       const other = await getOtherUser(telegramId);
       if (other) {
         await bot.sendMessage(
           other.telegram_id,
-          `🛒 ${user.name} купил(а) ${label} за ${price} ₽`
+          `🛒 ${user.name} купил(а) ${label} за ${price} ${CURRENCY}`
         );
       }
       return;
@@ -412,11 +414,11 @@ export function startBot(): void {
         const label = PACK_LABEL[s.name] ?? "пачка";
         grandTotal += s.total_spent;
         msg +=
-          `👤 ${s.name} (${label}, ${price} ₽/шт.)\n` +
-          `  Сегодня: ${s.today_packs} пач. = ${s.today_spent.toLocaleString("ru-RU")} ₽\n` +
-          `  За всё время: ${s.total_packs} пач. = ${s.total_spent.toLocaleString("ru-RU")} ₽\n\n`;
+          `👤 ${s.name} (${label}, ${price} ${CURRENCY}/шт.)\n` +
+          `  Сегодня: ${s.today_packs} пач. = ${s.today_spent.toLocaleString("ru-RU")} ${CURRENCY}\n` +
+          `  За всё время: ${s.total_packs} пач. = ${s.total_spent.toLocaleString("ru-RU")} ${CURRENCY}\n\n`;
       }
-      msg += `💰 Итого потрачено на двоих: ${grandTotal.toLocaleString("ru-RU")} ₽`;
+      msg += `💰 Итого потрачено на двоих: ${grandTotal.toLocaleString("ru-RU")} ${CURRENCY}`;
       await bot.sendMessage(chatId, msg.trim(), mainKeyboard() as any);
       return;
     }
