@@ -518,4 +518,60 @@ function scheduleDailyStats(bot: TelegramBot): void {
   });
 
   logger.info("Daily stats cron scheduled at 21:00 Moscow time");
+
+  cron.schedule("0 20 * * 0", async () => {
+    logger.info("Sending weekly report");
+    try {
+      const rows = await get7DayHistory();
+      const users = await pool.query<{ telegram_id: number; name: string }>(
+        "SELECT telegram_id, name FROM bot_users"
+      );
+      if (users.rows.length === 0) return;
+
+      const nameList = Array.from(new Set(rows.map((r) => r.name))).sort();
+      const totalByCig: Record<string, number> = {};
+      const totalByDay: Record<string, number[]> = {};
+
+      for (const name of nameList) {
+        totalByCig[name] = rows.filter((r) => r.name === name).reduce((s, r) => s + r.count, 0);
+        totalByDay[name] = rows.filter((r) => r.name === name).map((r) => r.count);
+      }
+
+      const moneyStats = await getMoneyStats();
+
+      let msg = "📊 Итоги недели:\n\n";
+
+      for (const name of nameList) {
+        const total = totalByCig[name] ?? 0;
+        const dayArr = totalByDay[name] ?? [];
+        const avg = dayArr.length > 0 ? (total / dayArr.length).toFixed(1) : "0";
+        const maxDay = Math.max(...dayArr, 0);
+        const money = moneyStats.find((s) => s.name === name);
+        const spent = money ? money.total_spent : 0;
+        const price = PACK_PRICE[name] ?? 0;
+        msg +=
+          `👤 ${name}\n` +
+          `  🚬 Сигарет за неделю: ${total}\n` +
+          `  📈 В среднем в день: ${avg}\n` +
+          `  🔺 Максимум за день: ${maxDay}\n` +
+          `  💰 Куплено пачек всего: ${money?.total_packs ?? 0} = ${spent.toLocaleString("ru-RU")} ${CURRENCY}\n\n`;
+      }
+
+      const grandTotal = nameList.reduce((s, n) => s + (totalByCig[n] ?? 0), 0);
+      const grandSpent = moneyStats.reduce((s, m) => s + m.total_spent, 0);
+      msg +=
+        `🏁 Итого на двоих за неделю: ${grandTotal} сиг.\n` +
+        `💸 Потрачено на двоих всего: ${grandSpent.toLocaleString("ru-RU")} ${CURRENCY}`;
+
+      for (const u of users.rows) {
+        await bot.sendMessage(u.telegram_id, msg.trim());
+      }
+    } catch (err) {
+      logger.error({ err }, "Error sending weekly report");
+    }
+  }, {
+    timezone: "Europe/Moscow"
+  });
+
+  logger.info("Weekly report cron scheduled at 20:00 Sunday Moscow time");
 }
