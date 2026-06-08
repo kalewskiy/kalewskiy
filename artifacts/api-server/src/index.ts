@@ -25,4 +25,7 @@ app.listen(port, (err) => {
   logger.info({ port }, "Server listening");
 });
 
-startBot();
+startBot().catch((err) => {
+  logger.error({ err }, "Failed to start bot");
+  process.exit(1);
+});

@@ -12,6 +12,30 @@ if (!TOKEN) {
 
 const pool = new Pool({ connectionString: process.env["DATABASE_URL"] });
 
+async function initDatabase(): Promise<void> {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS bot_users (
+      id SERIAL PRIMARY KEY,
+      telegram_id BIGINT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS cigarette_logs (
+      id SERIAL PRIMARY KEY,
+      telegram_id BIGINT NOT NULL,
+      smoked_at TIMESTAMP DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_cigarette_logs_date ON cigarette_logs (telegram_id, smoked_at);
+    CREATE TABLE IF NOT EXISTS pack_purchases (
+      id SERIAL PRIMARY KEY,
+      telegram_id BIGINT NOT NULL,
+      purchased_at TIMESTAMP DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_pack_purchases_user ON pack_purchases (telegram_id, purchased_at);
+  `);
+  logger.info("Database tables initialized");
+}
+
 const DAILY_LIMIT = 20;
 const NAMES = { sasha: "Саша", vera: "Вера" };
 
@@ -201,7 +225,9 @@ function progressBar(count: number, limit: number): string {
   return "🟥".repeat(filled) + "⬜".repeat(empty);
 }
 
-export function startBot(): void {
+export async function startBot(): Promise<void> {
+  await initDatabase();
+
   const bot = new TelegramBot(TOKEN!, { polling: true });
 
   logger.info("Telegram bot started with polling");
