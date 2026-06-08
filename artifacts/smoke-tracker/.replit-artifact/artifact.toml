@@ -1,0 +1,27 @@
+kind = "mobile"
+previewPath = "/smoke-tracker/"
+title = "Smoke Tracker"
+version = "1.0.0"
+id = "artifacts/smoke-tracker"
+router = "expo-domain"
+
+[[integratedSkills]]
+name = "expo"
+version = "1.0.0"
+
+[[services]]
+ensurePreviewReachable = "/status"
+name = "expo"
+paths = [ "/smoke-tracker/" ]
+localPort = 23658
+
+[services.development]
+run = "pnpm --filter @workspace/smoke-tracker run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/smoke-tracker", "run", "build" ]
+run = [ "pnpm", "--filter", "@workspace/smoke-tracker", "run", "serve" ]
+
+[services.env]
+PORT = "23658"
+BASE_PATH = "/smoke-tracker/"
